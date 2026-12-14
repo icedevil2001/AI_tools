@@ -1,0 +1,18 @@
+# This Vercel project builds food_logger/ (its Root Directory setting), but the
+# CLI uploads from the repository root -- a monorepo of unrelated Python
+# projects and their data. Without this it pushed 691MB and hit the free-tier
+# file limit.
+*
+!food_logger
+!food_logger/**
+
+# Bare patterns, last, so they win regardless of how the negations above are
+# resolved. Re-including a whole subtree with `!food_logger/**` also re-includes
+# node_modules inside it, and relying on a later path-specific rule to take it
+# back out again proved not to hold -- an upload that should have been 1MB went
+# out at 156MB compressed.
+node_modules
+.next
+.turbo
+supabase/.temp
+*.tsbuildinfo

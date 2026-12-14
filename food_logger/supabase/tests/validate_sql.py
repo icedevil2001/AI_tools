@@ -96,7 +96,10 @@ def check(paths, expect_transaction, label):
         elif notify_at < commit_at:
             problems.append("notify pgrst is inside the transaction; NOTIFY only fires on commit")
 
-    tables = re.findall(r"create table ([\w.]+)", code)
+    # "if" is what the pattern captures from `create table if not exists x`;
+    # that case is reported on its own below, so drop it here rather than also
+    # complaining that a table named "if" is missing RLS.
+    tables = [t for t in re.findall(r"create table ([\w.]+)", code) if t != "if"]
     enabled = set(re.findall(r"alter table ([\w.]+)\s+enable row level security", code))
     policies = re.findall(r"create policy (\w+) on ([\w.]+)", code)
 
@@ -113,6 +116,16 @@ def check(paths, expect_transaction, label):
     if dupes:
         problems.append(f"duplicate policy names (CREATE POLICY would fail): {dupes}")
 
+    # `create table if not exists` captures "if" as the table name and then
+    # reports it as missing RLS, which sends you looking for a table called
+    # "if". Say what actually happened instead.
+    for t in re.findall(r"create table (if not exists) ([\w.]+)", code):
+        problems.append(
+            f"'create table if not exists {t[1]}' -- drop the 'if not exists'. "
+            "Migrations run once against a known state; silently skipping a "
+            "table whose shape has changed is how a schema drifts."
+        )
+
     for name, opts in re.findall(r"create view ([\w.]+)\s*with \(([^)]*)\)", code):
         if "security_invoker" not in opts or "true" not in opts:
             problems.append(
@@ -121,6 +134,32 @@ def check(paths, expect_transaction, label):
             )
     for name in re.findall(r"create view ([\w.]+)\s*\n\s*as", code):
         problems.append(f"view {name} declares no options; it needs with (security_invoker = true)")
+
+    # The dangerous one, because it passes every check above by not matching
+    # them. `create or replace view` also cannot drop or reorder columns, so it
+    # silently keeps serving a stale column list after the base table changes.
+    for name in re.findall(r"create or replace view ([\w.]+)", code):
+        problems.append(
+            f"view {name} uses 'create or replace view', which skips the "
+            "security_invoker check above entirely and cannot reorder columns. "
+            "Use 'drop view if exists' followed by 'create view'."
+        )
+
+    # A security definer function with a mutable search_path is a
+    # privilege-escalation primitive: the caller controls which schema an
+    # unqualified name resolves in, and the function runs as its owner.
+    for m in re.finditer(r"security definer", code):
+        tail = code[m.end():]
+        stop = tail.find("DOLLARBODY")
+        window = tail[:stop] if stop != -1 else tail[:400]
+        if "set search_path" not in window:
+            preceding = code[max(0, m.start() - 200):m.start()]
+            fn = re.findall(r"create (?:or replace )?function ([\w.]+)", preceding)
+            problems.append(
+                f"security definer function {fn[-1] if fn else '(unknown)'} does not "
+                "set search_path -- it must carry `set search_path = ''` and fully "
+                "qualify every name"
+            )
 
     print(label)
     print(f"  tables {len(tables)}  views {len(re.findall(r'create view', code))}  "

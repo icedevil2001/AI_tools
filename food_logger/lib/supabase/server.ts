@@ -48,3 +48,13 @@ export function createServiceRoleClient() {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 }
+
+/**
+ * The client type both factories above actually return.
+ *
+ * They are pinned to the `foodlog` schema, which makes them incompatible with a
+ * bare `SupabaseClient` (whose default schema parameter is `public`). Modules
+ * that take a client as an argument should use this rather than widening to
+ * `any`, so that passing a wrongly-scoped client stays a type error.
+ */
+export type FoodlogClient = Awaited<ReturnType<typeof createClient>>;

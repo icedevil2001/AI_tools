@@ -10,7 +10,19 @@ import { publicEnv } from "@/lib/supabase/env";
  * session, so adding a new page cannot accidentally expose data by forgetting a
  * guard. Failing closed is the right default for a medical diary.
  */
-const PUBLIC_PATHS = ["/login"];
+const PUBLIC_PATHS = [
+  "/login",
+  // The reminder cron. Vercel calls this with a CRON_SECRET bearer token and no
+  // session cookie, so the sign-in gate would redirect it to /login and the
+  // route would never run -- reminders silently never send, with a 307 as the
+  // only evidence.
+  //
+  // Exempting it is safe because it is not unguarded: the route rejects
+  // anything without the right bearer token before touching the database. It
+  // authenticates as a machine rather than as a person, which is precisely why
+  // the session gate is the wrong check for it.
+  "/api/cron",
+];
 
 export async function middleware(request: NextRequest) {
   let response = NextResponse.next({ request });
@@ -76,6 +88,12 @@ export async function middleware(request: NextRequest) {
 export const config = {
   matcher: [
     // Everything except Next internals and static assets.
-    "/((?!_next/static|_next/image|favicon.ico|manifest.json|icons/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    //
+    // `sw.js` has to be excluded explicitly. The matcher is a deny-by-default
+    // allowlist, so without it the service worker request is redirected to
+    // /login for anyone without a session cookie, the browser receives HTML
+    // where it expected JavaScript, and registration fails silently -- no
+    // error, no notifications, nothing to indicate why.
+    "/((?!_next/static|_next/image|favicon.ico|manifest.json|sw\\.js|icons/|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };

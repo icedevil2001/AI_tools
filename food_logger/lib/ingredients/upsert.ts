@@ -1,5 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
-import type { Ingredient, IngredientSource } from "@/lib/supabase/database.types";
+import type { Ingredient, IngredientSource } from "@/lib/supabase/schema.types";
 import { displayName, normalizeIngredient } from "./normalize";
 
 /** One ingredient as it arrives from either the AI path or the manual form. */

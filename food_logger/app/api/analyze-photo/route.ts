@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { VisionError, extractIngredients } from "@/lib/openrouter";
+import { parseIngredientsText } from "@/lib/ingredients/parseLabel";
 import { createClient } from "@/lib/supabase/server";
 
 export const runtime = "nodejs";
@@ -59,8 +60,24 @@ export async function POST(request: Request) {
     // The audit row is written later, once the meal exists and has an id --
     // see saveMeal in app/log/actions.ts. Returning `raw` here lets that
     // happen without a second model call.
+    // When the photo was of packaging, split the verbatim text deterministically
+    // as well and merge anything the model's own split dropped. The model reads
+    // the words; the splitter is better at not losing the last additive in a
+    // long parenthesised list, which is exactly the entry most worth having.
+    const merged = [...extraction.ingredients];
+    if (extraction.is_label && extraction.ingredients_text) {
+      const seen = new Set(merged.map((i) => i.name.toLowerCase()));
+      for (const name of parseIngredientsText(extraction.ingredients_text).ingredients) {
+        if (seen.has(name.toLowerCase())) continue;
+        seen.add(name.toLowerCase());
+        // Low confidence: it appears in the printed text but the model did not
+        // list it, so one of the two is wrong and the chip should say so.
+        merged.push({ name, confidence: 0.4, quantity_note: null });
+      }
+    }
+
     return NextResponse.json({
-      ingredients: extraction.ingredients,
+      ingredients: merged,
       model,
       raw,
     });

@@ -1,3 +1,5 @@
+import { displayForCanonical, resolveSynonym } from "./synonyms";
+
 /**
  * Ingredient canonicalization.
  *
@@ -216,7 +218,13 @@ export function normalizeIngredient(raw: string): string | null {
   // intact; "grilled sweet potato" still loses only "grilled".
   const hasProtectedHead = tokens.some((t) => PROTECTED_HEADS.has(t));
 
-  let kept = tokens.filter((token) => {
+  let kept = tokens.filter((token, index) => {
+    // "vitamin a" must not become "vitamin". The letter IS the ingredient, and
+    // "a" is otherwise a stopword -- so the two rules collide on exactly the
+    // names that matter most on a label. Anything immediately after "vitamin"
+    // is kept whatever it is.
+    if (index > 0 && tokens[index - 1] === "vitamin") return true;
+
     if (STOPWORDS.has(token)) return false;
     if (PREPARATION_WORDS.has(token)) return false;
     if (!hasProtectedHead && CUT_WORDS.has(token)) return false;
@@ -234,7 +242,13 @@ export function normalizeIngredient(raw: string): string | null {
   kept = kept.filter((t) => t.length > 0);
   if (kept.length === 0) return null;
 
-  return kept.join(" ");
+  const key = kept.join(" ");
+
+  // Last, so that synonyms are matched against the fully canonicalised form
+  // rather than against whatever spelling arrived. "Vitamin B2" and
+  // "Riboflavin (B2)" both reach "riboflavin b2" before this point, and both
+  // leave it as the same ingredient.
+  return resolveSynonym(key)?.canonical ?? key;
 }
 
 /**
@@ -243,5 +257,16 @@ export function normalizeIngredient(raw: string): string | null {
  * show "Chicken breast" while the key underneath is "chicken".
  */
 export function displayName(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
+  const tidied = raw.replace(/\s+/g, " ").trim();
+
+  // A recognised synonym gets the name a person would say. The packet is
+  // obliged to print "pteroylmonoglutamic acid"; nobody reading their own diary
+  // is helped by seeing it there.
+  const normalized = normalizeIngredient(tidied);
+  if (normalized) {
+    const canonical = displayForCanonical(normalized);
+    if (canonical) return canonical;
+  }
+
+  return tidied;
 }
