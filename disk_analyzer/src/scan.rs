@@ -252,14 +252,17 @@ fn refine(es: &[Entry], groups: Vec<Vec<u32>>, full: bool, sums: &mut HashMap<Su
 /// `sums` is the checksum cache: used, filled in, and pruned to files that still exist.
 pub fn find_dups(es: &[Entry], min_len: u64, mode: DupMode, sums: &mut HashMap<SumKey, Sums>) -> Vec<Vec<u32>> {
     let min_len = min_len.max(1);
-    let live: HashSet<SumKey> = es.iter().filter(|e| e.is_file && e.len >= min_len).map(sum_key).collect();
+    // size == 0 with len > 0: cloud-only (iCloud/Dropbox "dataless") or sparse. Reading one makes macOS download it,
+    // and deleting a copy frees nothing locally, so never checksum those.
+    let cand = |e: &Entry| e.is_file && e.len >= min_len && e.size > 0;
+    let live: HashSet<SumKey> = es.iter().filter(|e| cand(e)).map(sum_key).collect();
     sums.retain(|k, _| live.contains(k)); // forget deleted / changed files
     if mode == DupMode::Off {
         return vec![];
     }
     let mut by_key: HashMap<(&str, u64, i64), Vec<u32>> = HashMap::new();
     for (i, e) in es.iter().enumerate() {
-        if e.is_file && e.len >= min_len {
+        if cand(e) {
             let k = if mode == DupMode::Quick { (e.name.as_str(), e.len, e.mtime) } else { ("", e.len, 0) };
             by_key.entry(k).or_default().push(i as u32);
         }
@@ -300,14 +303,17 @@ mod tests {
         fs::write(d.join("c"), &c).unwrap();
         fs::hard_link(d.join("a"), d.join("a_link")).unwrap();
         fs::write(d.join("node_modules/x"), b"x").unwrap();
+        for s in ["s1", "s2"] {
+            File::create(d.join(s)).unwrap().set_len(3_000_000).unwrap(); // 0 blocks on disk, like a cloud-only file
+        }
         let old_t = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
         File::open(d.join("b")).unwrap().set_times(FileTimes::new().set_accessed(old_t)).unwrap();
 
         let es = scan(&d, true, &[]).unwrap();
-        assert_eq!(es[0].files, 5);
+        assert_eq!(es[0].files, 7);
         let mut sums = HashMap::new();
         let groups = find_dups(&es, 1, DupMode::Full, &mut sums);
-        assert_eq!(groups.len(), 1, "only a/b are identical; a_link is the same inode as a");
+        assert_eq!(groups.len(), 1, "only a/b: a_link is a's inode, s1/s2 hold no local data");
         let names: Vec<&str> = groups[0].iter().map(|&i| es[i as usize].name.as_str()).collect();
         assert!(names.len() == 2 && names.contains(&"b") && !names.contains(&"c"));
         assert!(find_dups(&es, 1, DupMode::Quick, &mut sums).is_empty(), "quick mode needs matching names");
@@ -325,7 +331,7 @@ mod tests {
         fs::remove_file(d.join("b")).unwrap();
         let es2 = scan(&d, true, &es).unwrap();
         assert!(es2.iter().any(|e| e.name == "new") && !es2.iter().any(|e| e.name == "b"));
-        assert_eq!(es2[0].files, 5);
+        assert_eq!(es2[0].files, 7);
         assert!(find_dups(&es2, 1, DupMode::Full, &mut sums).is_empty());
         assert!(sums.keys().all(|k| es2.iter().any(|e| sum_key(e) == *k)));
         fs::remove_dir_all(&d).unwrap();
