@@ -1,7 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import type { IngredientSource } from "@/lib/supabase/database.types";
+import { flagFor, type IngredientFlag, type PersonalHistory } from "@/lib/ingredients/flags";
+import { EVIDENCE_LABEL } from "@/lib/ingredients/concerns";
+import type { IngredientSource } from "@/lib/supabase/schema.types";
 
 export interface ChipIngredient {
   name: string;
@@ -22,10 +24,19 @@ export interface ChipIngredient {
 export function IngredientChips({
   ingredients,
   onChange,
+  history = {},
 }: {
   ingredients: ChipIngredient[];
   onChange: (next: ChipIngredient[]) => void;
+  /**
+   * This subject's own eating history, for the red flag. Empty by default so
+   * the component still works anywhere it is rendered without it.
+   */
+  history?: Record<string, PersonalHistory>;
 }) {
+  // Which chip's explanation is open. A colour on its own is an accusation
+  // without evidence, so every flag can be tapped to see what is behind it.
+  const [explaining, setExplaining] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
 
   function add() {
@@ -39,6 +50,14 @@ export function IngredientChips({
     onChange(ingredients.filter((_, i) => i !== index));
   }
 
+  const flags: Array<IngredientFlag | null> = ingredients.map((i) => flagFor(i.name, history));
+  const anyFlagged = flags.some(Boolean);
+  const openFlag = explaining === null ? null : flags[explaining];
+  const explained =
+    openFlag && explaining !== null && ingredients[explaining]
+      ? { name: ingredients[explaining].name, flag: openFlag }
+      : null;
+
   return (
     <div>
       <div className="flex flex-wrap gap-2">
@@ -50,25 +69,41 @@ export function IngredientChips({
             ingredient.confidence !== null &&
             ingredient.confidence < 0.6;
 
+          const flag = flags[index];
+
           return (
             <span
               key={`${ingredient.name}-${index}`}
               className={[
                 "inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-sm",
-                uncertain
-                  ? "border-dashed border-amber-400 bg-amber-50 text-amber-900"
-                  : "border-ink/15 bg-white text-ink",
+                flag?.level === "red"
+                  ? "border-red-400 bg-red-50 text-red-900"
+                  : flag?.level === "orange"
+                    ? "border-orange-400 bg-orange-50 text-orange-900"
+                    : uncertain
+                      ? "border-dashed border-amber-400 bg-amber-50 text-amber-900"
+                      : "border-ink/15 bg-white text-ink",
               ].join(" ")}
             >
+              {/* The confidence number is deliberately not shown. It read as
+                  false precision on a screen whose only useful action is "is
+                  this right, yes or no", and 62% versus 71% changes nothing
+                  about that. The value is still stored on every row, because
+                  the analysis later does need to know how much to trust an
+                  ingredient nobody corrected -- the dashed amber styling above
+                  carries the same warning without the spurious digits. */}
               <span>{ingredient.name}</span>
 
-              {ingredient.source === "ai" && ingredient.confidence !== null && (
-                <span
-                  className="text-xs tabular-nums opacity-60"
-                  title={`Model confidence ${(ingredient.confidence * 100).toFixed(0)}%`}
+              {flag && (
+                <button
+                  type="button"
+                  onClick={() => setExplaining(explaining === index ? null : index)}
+                  aria-label={`Why ${ingredient.name} is flagged`}
+                  aria-expanded={explaining === index}
+                  className="grid h-5 w-5 place-items-center rounded-full border border-current text-[11px] font-semibold leading-none"
                 >
-                  {(ingredient.confidence * 100).toFixed(0)}%
-                </span>
+                  ?
+                </button>
               )}
 
               <button
@@ -112,10 +147,63 @@ export function IngredientChips({
         </button>
       </div>
 
-      {ingredients.some((i) => i.source === "ai") && (
-        <p className="mt-2 text-xs text-ink/50">
-          Dashed chips are ones the AI wasn&apos;t confident about. Check them before saving.
-        </p>
+      {explained && (
+        <div
+          className={[
+            "mt-3 rounded-xl border px-4 py-3",
+            explained.flag.level === "red"
+              ? "border-red-200 bg-red-50"
+              : "border-orange-200 bg-orange-50",
+          ].join(" ")}
+        >
+          <p
+            className={[
+              "text-sm font-medium",
+              explained.flag.level === "red" ? "text-red-900" : "text-orange-900",
+            ].join(" ")}
+          >
+            {explained.name} — {explained.flag.label}
+          </p>
+          <p
+            className={[
+              "mt-1 text-xs leading-relaxed",
+              explained.flag.level === "red" ? "text-red-900/80" : "text-orange-900/80",
+            ].join(" ")}
+          >
+            {explained.flag.detail}
+          </p>
+
+          {explained.flag.concern && (
+            <p className="mt-2 text-xs text-ink/50">
+              {EVIDENCE_LABEL[explained.flag.concern.strength]} ·{" "}
+              {explained.flag.concern.source}
+            </p>
+          )}
+
+          {explained.flag.level === "red" && (
+            <p className="mt-2 text-xs text-ink/50">
+              This is a coincidence in time, not a cause. Something eaten at most meals will
+              come before most episodes without being responsible for any of them.
+            </p>
+          )}
+        </div>
+      )}
+
+      {(ingredients.some((i) => i.source === "ai") || anyFlagged) && (
+        <div className="mt-2 space-y-1 text-xs text-ink/50">
+          {ingredients.some((i) => i.source === "ai") && (
+            <p>Dashed chips are ones the AI wasn&apos;t confident about. Check them before saving.</p>
+          )}
+          {anyFlagged && (
+            <p>
+              <span className="font-medium text-red-800">Red</span> means it has come before an
+              episode of yours before;{" "}
+              <span className="font-medium text-orange-800">orange</span> means there is
+              published research worth knowing about. Tap <strong>?</strong> on a chip for the
+              detail. Neither means you should avoid it.
+            </p>
+          )}
+        </div>
       )}
     </div>
   );

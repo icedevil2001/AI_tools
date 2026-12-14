@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { z } from "zod";
 import { setMealIngredients, type IngredientInput } from "@/lib/ingredients/upsert";
 import { createClient } from "@/lib/supabase/server";
+import { requireEditableSubject } from "@/lib/subjects/active";
 
 const UpdateMealSchema = z.object({
   mealId: z.string().uuid(),
@@ -37,10 +38,9 @@ export async function updateMeal(input: z.input<typeof UpdateMealSchema>) {
   }
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: "Not signed in." };
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
 
   const { mealId, eatenAt, portionSize, notes, ingredients } = parsed.data;
 
@@ -56,7 +56,7 @@ export async function updateMeal(input: z.input<typeof UpdateMealSchema>) {
       notes: notes || null,
     })
     .eq("id", mealId)
-    .eq("user_id", user.id);
+    .eq("subject_id", subject.id);
 
   if (error) return { ok: false, error: error.message };
 
@@ -72,10 +72,9 @@ export async function updateMeal(input: z.input<typeof UpdateMealSchema>) {
 
 export async function deleteMeal(mealId: string) {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: "Not signed in." };
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
 
   // meal_ingredients and ai_extractions cascade. The stored photo does not, so
   // remove it explicitly rather than leaving an orphan in the bucket.
@@ -83,14 +82,22 @@ export async function deleteMeal(mealId: string) {
     .from("meals")
     .select("photo_path")
     .eq("id", mealId)
-    .eq("user_id", user.id)
+    .eq("subject_id", subject.id)
     .single();
 
   if (meal?.photo_path) {
-    await supabase.storage.from("meal-photos").remove([meal.photo_path]);
+    // Checked, unlike before: a failed remove leaves an object in the bucket
+    // that nothing references and nothing will ever look for again. Not fatal
+    // -- deleting the row still matters more -- but it must not be silent.
+    const { error: photoError } = await supabase.storage
+      .from("meal-photos")
+      .remove([meal.photo_path]);
+    if (photoError) {
+      console.error("[deleteMeal] orphaned photo", meal.photo_path, photoError.message);
+    }
   }
 
-  const { error } = await supabase.from("meals").delete().eq("id", mealId).eq("user_id", user.id);
+  const { error } = await supabase.from("meals").delete().eq("id", mealId).eq("subject_id", subject.id);
   if (error) return { ok: false, error: error.message };
 
   revalidatePath("/history");
@@ -104,6 +111,10 @@ const UpdateEpisodeSchema = z.object({
   symptoms: z.array(z.string().min(1).max(60)).max(20),
   severity: z.number().int().min(1).max(10).nullable().optional(),
   notes: z.string().max(2000).nullable().optional(),
+  glucoseMmolL: z.number().positive().max(60).nullable().optional(),
+  pulseBpm: z.number().int().min(20).max(300).nullable().optional(),
+  bpSystolic: z.number().int().min(40).max(300).nullable().optional(),
+  bpDiastolic: z.number().int().min(20).max(200).nullable().optional(),
 });
 
 export async function updateEpisode(input: z.input<typeof UpdateEpisodeSchema>) {
@@ -112,20 +123,39 @@ export async function updateEpisode(input: z.input<typeof UpdateEpisodeSchema>) 
     return { ok: false, error: parsed.error.issues.map((i) => i.message).join("; ") };
   }
 
-  const { episodeId, startedAt, endedAt, symptoms, severity, notes } = parsed.data;
+  const {
+    episodeId,
+    startedAt,
+    endedAt,
+    symptoms,
+    severity,
+    notes,
+    glucoseMmolL,
+    pulseBpm,
+    bpSystolic,
+    bpDiastolic,
+  } = parsed.data;
 
   if (endedAt && new Date(endedAt) < new Date(startedAt)) {
     return { ok: false, error: "The episode can't end before it started." };
   }
-  if (symptoms.length === 0) {
-    return { ok: false, error: "An episode needs at least one symptom." };
+
+  // Symptoms are required only once the episode is closed. An open one is
+  // allowed to have none, because the one-tap start deliberately records the
+  // moment before anything else is known -- demanding detail here would make
+  // that episode uneditable until it ended.
+  if (endedAt && symptoms.length === 0) {
+    return { ok: false, error: "An episode needs at least one symptom before it's closed." };
+  }
+
+  if ((bpSystolic == null) !== (bpDiastolic == null)) {
+    return { ok: false, error: "Blood pressure needs both numbers, or neither." };
   }
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: "Not signed in." };
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
 
   const { error } = await supabase
     .from("episodes")
@@ -135,9 +165,13 @@ export async function updateEpisode(input: z.input<typeof UpdateEpisodeSchema>) 
       symptoms,
       severity: severity ?? null,
       notes: notes || null,
+      glucose_mmol_l: glucoseMmolL ?? null,
+      pulse_bpm: pulseBpm ?? null,
+      bp_systolic: bpSystolic ?? null,
+      bp_diastolic: bpDiastolic ?? null,
     })
     .eq("id", episodeId)
-    .eq("user_id", user.id);
+    .eq("subject_id", subject.id);
 
   if (error) return { ok: false, error: error.message };
 
@@ -147,16 +181,15 @@ export async function updateEpisode(input: z.input<typeof UpdateEpisodeSchema>) 
 
 export async function deleteEpisode(episodeId: string) {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: "Not signed in." };
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
 
   const { error } = await supabase
     .from("episodes")
     .delete()
     .eq("id", episodeId)
-    .eq("user_id", user.id);
+    .eq("subject_id", subject.id);
 
   if (error) return { ok: false, error: error.message };
 

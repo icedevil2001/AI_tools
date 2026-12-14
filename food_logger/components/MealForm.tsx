@@ -6,11 +6,25 @@ import { saveMeal, setMealPhoto } from "@/app/log/actions";
 import { prepareImage } from "@/lib/image";
 import { createClient } from "@/lib/supabase/client";
 import { IngredientChips, type ChipIngredient } from "./IngredientChips";
+import { PackagedFood } from "./PackagedFood";
+import { VoiceLog } from "./VoiceLog";
+import { RepeatMeals } from "./QuickAdd";
+import type { MealTemplate } from "@/lib/meals/templates";
+import type { PersonalHistory } from "@/lib/ingredients/flags";
 import { formatGap, toLocalInputValue, fromLocalInputValue } from "@/lib/time";
 
 type Phase = "idle" | "analyzing" | "saving";
 
-export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: number | null }) {
+export function MealForm({
+  minutesSinceLastMeal,
+  templates,
+  history,
+}: {
+  minutesSinceLastMeal: number | null;
+  templates: MealTemplate[];
+  /** This subject's own eating history, for flagging chips before saving. */
+  history: Record<string, PersonalHistory>;
+}) {
   const router = useRouter();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -22,6 +36,9 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
   const [preview, setPreview] = useState<string | null>(null);
   const [photoBlob, setPhotoBlob] = useState<Blob | null>(null);
   const [extraction, setExtraction] = useState<{ model: string; raw: unknown } | null>(null);
+  // Set when the photo turned out to be packaging rather than a plate, so the
+  // printed list can be shown next to the chips it was split into.
+  const [labelText, setLabelText] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
   async function handleFile(event: React.ChangeEvent<HTMLInputElement>) {
@@ -50,6 +67,12 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
       }
 
       setExtraction({ model: body.model, raw: body.raw });
+      setLabelText(body.isLabel ? (body.ingredientsText ?? null) : null);
+      if (body.isLabel && body.productName) {
+        setNotes((current) =>
+          current.includes(body.productName) ? current : [current, body.productName].filter(Boolean).join(" · "),
+        );
+      }
       setIngredients(
         (body.ingredients as Array<{ name: string; confidence: number; quantity_note?: string | null }>).map(
           (i) => ({
@@ -61,7 +84,11 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
         ),
       );
       if (body.ingredients.length === 0) {
-        setMessage("The AI didn't find any food in that photo. Add the ingredients yourself.");
+        setMessage(
+          body.isLabel
+            ? "Couldn't read the ingredients list in that photo. Try again, closer."
+            : "The AI didn't find any food in that photo. Add the ingredients yourself.",
+        );
       }
     } catch (error) {
       setMessage((error as Error).message);
@@ -70,6 +97,36 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
       // Allow re-picking the same file, which otherwise fires no change event.
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
+  }
+
+  /**
+   * Merge ingredients from a barcode, a label photo or speech into the chips.
+   *
+   * Appends rather than replaces: one meal routinely involves more than one
+   * packet, and a second scan that wiped the first would lose work silently.
+   * Deduplicated by name so scanning the same thing twice is harmless.
+   *
+   * The product or transcript is appended to the notes rather than becoming an
+   * ingredient -- "Sainsbury's tomato soup" is useful context for a person
+   * reading the diary, but as an ingredient it would fragment the dictionary
+   * that every future correlation depends on.
+   */
+  function addIngredients(incoming: ChipIngredient[], note: string | null) {
+    setIngredients((current) => {
+      const seen = new Set(current.map((i) => i.name.toLowerCase()));
+      const added = incoming.filter((i) => {
+        const key = i.name.toLowerCase();
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      return [...current, ...added];
+    });
+
+    if (note) {
+      setNotes((current) => (current.includes(note) ? current : [current, note].filter(Boolean).join(" · ")));
+    }
+    setMessage(null);
   }
 
   async function handleSave() {
@@ -82,6 +139,7 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
 
     const result = await saveMeal({
       eatenAt: fromLocalInputValue(eatenAt),
+      kind: "meal",
       portionSize: portionSize || null,
       notes: notes || null,
       ingredients: ingredients.map((i) => ({
@@ -93,7 +151,7 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
       extraction,
     });
 
-    if (!result.ok || !result.mealId) {
+    if (!result.ok || !result.mealId || !result.subjectId) {
       setPhase("idle");
       setMessage(result.error ?? "Could not save that meal.");
       return;
@@ -102,19 +160,20 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
     // Upload the photo after the meal exists, because the object path contains
     // the meal id. A failed upload does not discard the meal -- the ingredients
     // are the data that matters; the photo is a convenience.
+    //
+    // The prefix is the subject id as the SERVER reported it, not something
+    // re-derived here. Asking the browser again would reintroduce a race: if
+    // someone switches subject in another tab between the save and this upload,
+    // the photo lands under a prefix that has nothing to do with the meal row
+    // it is about, and the storage policy then hides it from everyone.
     if (photoBlob) {
       try {
         const supabase = createClient();
-        const {
-          data: { user },
-        } = await supabase.auth.getUser();
-        if (user) {
-          const path = `${user.id}/${result.mealId}.jpg`;
-          const { error } = await supabase.storage
-            .from("meal-photos")
-            .upload(path, photoBlob, { contentType: "image/jpeg", upsert: true });
-          if (!error) await setMealPhoto({ mealId: result.mealId, photoPath: path });
-        }
+        const path = `${result.subjectId}/${result.mealId}.jpg`;
+        const { error } = await supabase.storage
+          .from("meal-photos")
+          .upload(path, photoBlob, { contentType: "image/jpeg", upsert: true });
+        if (!error) await setMealPhoto({ mealId: result.mealId, photoPath: path });
       } catch {
         // Non-fatal, as above.
       }
@@ -133,6 +192,27 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
           It&apos;s been <span className="font-medium text-ink">{formatGap(minutesSinceLastMeal)}</span>{" "}
           since your last logged meal.
         </p>
+      )}
+
+      {/* Offered only before anything has been entered. Once there are chips on
+          screen, a one-tap "replace everything with a previous meal" button is
+          a way to lose work rather than save it. */}
+      {ingredients.length === 0 && !preview && (
+        <RepeatMeals
+          templates={templates}
+          onPick={(names) => {
+            setIngredients(
+              names.map((name) => ({
+                name,
+                source: "manual" as const,
+                confidence: null,
+                quantityNote: null,
+              })),
+            );
+            setEatenAt(toLocalInputValue(new Date()));
+            setMessage(null);
+          }}
+        />
       )}
 
       <div>
@@ -161,13 +241,28 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
           />
         )}
         <p className="mt-2 text-center text-xs text-ink/50">
-          A photo is optional — you can log everything by hand.
+          The plate or the packet — it works out which. A photo is optional; you can log
+          everything by hand.
         </p>
+
+        {/* The printed list, shown beside the chips it was split into. Splitting
+            a label is where this goes wrong, and the only way to notice is to
+            see the source text and the result together. */}
+        {labelText && (
+          <div className="mt-3 rounded-xl bg-white px-4 py-3">
+            <p className="text-xs font-medium text-ink/60">Printed on the packet</p>
+            <p className="mt-1 text-xs leading-relaxed text-ink/70">{labelText}</p>
+          </div>
+        )}
       </div>
+
+      <PackagedFood onIngredients={addIngredients} />
+
+      <VoiceLog onResult={addIngredients} />
 
       <section>
         <h2 className="mb-2 text-sm font-medium text-ink">Ingredients</h2>
-        <IngredientChips ingredients={ingredients} onChange={setIngredients} />
+        <IngredientChips ingredients={ingredients} onChange={setIngredients} history={history} />
       </section>
 
       <div className="grid gap-4">
@@ -175,6 +270,7 @@ export function MealForm({ minutesSinceLastMeal }: { minutesSinceLastMeal: numbe
           <span className="text-sm font-medium text-ink">When</span>
           <input
             type="datetime-local"
+            suppressHydrationWarning
             value={eatenAt}
             onChange={(e) => setEatenAt(e.target.value)}
             className="mt-1 w-full rounded-xl border border-ink/15 bg-white px-4 py-3 outline-none focus:border-ink/40"

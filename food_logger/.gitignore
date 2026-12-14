@@ -10,6 +10,10 @@ next-env.d.ts
 .vercel
 .DS_Store
 
+# Supabase CLI scratch state. `linked-project.json` and `project-ref` name the
+# live project, so this must not be committed.
+supabase/.temp/
+
 # The repository root .gitignore excludes `lib/` and `*.png` for the Python
 # projects alongside this one. Both are real source here -- lib/ holds the
 # application code and the icons are required for the PWA install prompt -- so

@@ -1,8 +1,12 @@
 import Link from "next/link";
 import { NavBar } from "@/components/NavBar";
+import { NoSubject, SubjectBanner } from "@/components/SubjectBanner";
 import { createClient } from "@/lib/supabase/server";
+import { getActiveSubject } from "@/lib/subjects/active";
+import { flagFor, getIngredientHistory, type PersonalHistory } from "@/lib/ingredients/flags";
 import { formatDateTime, formatGap, formatTime } from "@/lib/time";
-import type { EpisodeWithTiming, MealWithTiming } from "@/lib/supabase/database.types";
+import { KIND_LABEL } from "@/lib/drinks";
+import type { EpisodeWithTiming, MealWithTiming } from "@/lib/supabase/schema.types";
 
 export const dynamic = "force-dynamic";
 
@@ -23,6 +27,26 @@ type TimelineEntry =
 
 export default async function HistoryPage() {
   const supabase = await createClient();
+  const subject = await getActiveSubject(supabase);
+
+  if (!subject) {
+    return (
+      <main className="mx-auto w-full max-w-md px-5 pb-28 pt-8">
+        <h1 className="text-xl font-semibold text-ink">History</h1>
+        <NoSubject />
+        <NavBar />
+      </main>
+    );
+  }
+
+  // Rendered in the SUBJECT's zone rather than each viewer's, so that everyone
+  // logging for the same person sees the same clock times and the same day
+  // boundaries. See syncTimeZone in app/actions.ts for how it gets set.
+  const timeZone = subject.timezone;
+
+  // The same flags the logging screen shows, so an entry does not change
+  // meaning between being written and being read back.
+  const ingredientHistory = await getIngredientHistory(supabase, subject.id);
 
   // Timing comes from the views so the intervals shown here are the same ones
   // every other surface derives.
@@ -32,9 +56,23 @@ export default async function HistoryPage() {
   // manages to infer the foreign key, which is not guaranteed. Joining in
   // application code costs one extra round trip and removes that dependency
   // entirely.
+  // The subject filter is load-bearing, not defensive. RLS returns every
+  // subject this user can see, so a carer looking after two people would get
+  // both timelines interleaved into one list -- each row's own interval
+  // correctly computed, the whole thing describing nobody.
   const [{ data: meals }, { data: episodes }] = await Promise.all([
-    supabase.from("v_meals").select("*").order("eaten_at", { ascending: false }).limit(100),
-    supabase.from("v_episodes").select("*").order("started_at", { ascending: false }).limit(100),
+    supabase
+      .from("v_meals")
+      .select("*")
+      .eq("subject_id", subject.id)
+      .order("eaten_at", { ascending: false })
+      .limit(100),
+    supabase
+      .from("v_episodes")
+      .select("*")
+      .eq("subject_id", subject.id)
+      .order("started_at", { ascending: false })
+      .limit(100),
   ]);
 
   const mealIds = ((meals as MealWithTiming[] | null) ?? []).map((m) => m.id);
@@ -70,11 +108,20 @@ export default async function HistoryPage() {
     <main className="mx-auto w-full max-w-md px-5 pb-28 pt-8">
       <div className="flex items-baseline justify-between gap-3">
         <h1 className="text-xl font-semibold text-ink">History</h1>
-        <a href="/api/export" className="shrink-0 text-sm font-medium underline">
-          Export CSV
-        </a>
+        <div className="flex shrink-0 gap-3 text-sm font-medium">
+          {/* The only route to the sharing screen for someone with a single
+              subject, who therefore never sees the switcher banner. */}
+          <Link href="/subjects" className="underline">
+            Sharing
+          </Link>
+          <a href="/api/export" className="underline">
+            Export CSV
+          </a>
+        </div>
       </div>
       <p className="mt-1 text-sm text-ink/60">Most recent first.</p>
+
+      <SubjectBanner subject={subject} />
 
       {entries.length === 0 ? (
         <div className="mt-10 rounded-2xl border border-dashed border-ink/20 p-8 text-center">
@@ -87,9 +134,18 @@ export default async function HistoryPage() {
         <ol className="mt-6 space-y-3">
           {entries.map((entry) =>
             entry.kind === "meal" ? (
-              <MealCard key={`meal-${entry.meal.id}`} meal={entry.meal} />
+              <MealCard
+                key={`meal-${entry.meal.id}`}
+                meal={entry.meal}
+                timeZone={timeZone}
+                ingredientHistory={ingredientHistory}
+              />
             ) : (
-              <EpisodeCard key={`ep-${entry.episode.id}`} episode={entry.episode} />
+              <EpisodeCard
+                key={`ep-${entry.episode.id}`}
+                episode={entry.episode}
+                timeZone={timeZone}
+              />
             ),
           )}
         </ol>
@@ -105,7 +161,15 @@ export default async function HistoryPage() {
   );
 }
 
-function MealCard({ meal }: { meal: MealRow }) {
+function MealCard({
+  meal,
+  timeZone,
+  ingredientHistory,
+}: {
+  meal: MealRow;
+  timeZone: string;
+  ingredientHistory: Record<string, PersonalHistory>;
+}) {
   const names = meal.meal_ingredients
     .map((mi) => mi.ingredients?.name)
     .filter((n): n is string => Boolean(n));
@@ -113,7 +177,16 @@ function MealCard({ meal }: { meal: MealRow }) {
   return (
     <li className="rounded-2xl bg-white p-4">
       <div className="flex items-baseline justify-between gap-3">
-        <span className="text-sm font-medium text-ink">{formatDateTime(meal.eaten_at)}</span>
+        <span className="text-sm font-medium text-ink">
+          {formatDateTime(meal.eaten_at, timeZone)}
+          {/* Only non-meals are labelled. Tagging every row "Meal" would be
+              noise on the commonest case. */}
+          {meal.kind !== "meal" && (
+            <span className="ml-2 rounded-full bg-ink/5 px-2 py-0.5 text-xs font-normal text-ink/60">
+              {KIND_LABEL[meal.kind]}
+            </span>
+          )}
+        </span>
         {meal.minutes_since_previous_meal !== null && (
           <span className="shrink-0 text-xs text-ink/50">
             {formatGap(meal.minutes_since_previous_meal)} after the last
@@ -122,7 +195,30 @@ function MealCard({ meal }: { meal: MealRow }) {
       </div>
 
       <p className="mt-1.5 text-sm text-ink/80">
-        {names.length > 0 ? names.join(", ") : <span className="text-ink/40">No ingredients</span>}
+        {names.length > 0 ? (
+          names.map((name, i) => {
+            const flag = flagFor(name, ingredientHistory);
+            return (
+              <span key={`${name}-${i}`}>
+                {i > 0 && ", "}
+                <span
+                  title={flag ? `${flag.label} — ${flag.detail}` : undefined}
+                  className={
+                    flag?.level === "red"
+                      ? "font-medium text-red-800 underline decoration-red-300 decoration-dotted underline-offset-2"
+                      : flag?.level === "orange"
+                        ? "text-orange-800 underline decoration-orange-300 decoration-dotted underline-offset-2"
+                        : undefined
+                  }
+                >
+                  {name}
+                </span>
+              </span>
+            );
+          })
+        ) : (
+          <span className="text-ink/40">No ingredients</span>
+        )}
       </p>
 
       {meal.portion_size && <p className="mt-1 text-xs text-ink/50">Portion: {meal.portion_size}</p>}
@@ -138,13 +234,19 @@ function MealCard({ meal }: { meal: MealRow }) {
   );
 }
 
-function EpisodeCard({ episode }: { episode: EpisodeWithTiming }) {
+function EpisodeCard({
+  episode,
+  timeZone,
+}: {
+  episode: EpisodeWithTiming;
+  timeZone: string;
+}) {
   return (
     <li className="rounded-2xl border border-amber-200 bg-amber-50 p-4">
       <div className="flex items-baseline justify-between gap-3">
         <span className="text-sm font-medium text-amber-950">
-          {formatDateTime(episode.started_at)}
-          {episode.ended_at && <> – {formatTime(episode.ended_at)}</>}
+          {formatDateTime(episode.started_at, timeZone)}
+          {episode.ended_at && <> – {formatTime(episode.ended_at, timeZone)}</>}
         </span>
         <span className="shrink-0 text-xs text-amber-900/70">
           {episode.is_ongoing ? "ongoing" : formatGap(episode.duration_minutes)}

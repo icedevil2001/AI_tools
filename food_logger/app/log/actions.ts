@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { setMealIngredients, type IngredientInput } from "@/lib/ingredients/upsert";
 import { createClient, createServiceRoleClient } from "@/lib/supabase/server";
+import { requireEditableSubject } from "@/lib/subjects/active";
 
 const IngredientInputSchema = z.object({
   name: z.string().min(1).max(120),
@@ -14,6 +15,7 @@ const IngredientInputSchema = z.object({
 
 const SaveMealSchema = z.object({
   eatenAt: z.string().datetime({ offset: true }),
+  kind: z.enum(["meal", "drink", "snack", "supplement"]).default("meal"),
   portionSize: z.string().max(80).nullable().optional(),
   notes: z.string().max(2000).nullable().optional(),
   ingredients: z.array(IngredientInputSchema).max(60),
@@ -26,6 +28,12 @@ export type SaveMealInput = z.input<typeof SaveMealSchema>;
 export interface SaveMealResult {
   ok: boolean;
   mealId?: string;
+  /**
+   * The subject the meal was filed against. Returned so the client can build
+   * the photo's storage path from the server's answer rather than re-deriving
+   * it -- see MealForm.
+   */
+  subjectId?: string;
   error?: string;
 }
 
@@ -42,13 +50,19 @@ export async function saveMeal(input: SaveMealInput): Promise<SaveMealResult> {
 
   if (!user) return { ok: false, error: "Not signed in." };
 
-  const { eatenAt, portionSize, notes, ingredients, extraction } = parsed.data;
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
+
+  const { eatenAt, kind, portionSize, notes, ingredients, extraction } = parsed.data;
 
   const { data: meal, error: mealError } = await supabase
     .from("meals")
     .insert({
-      user_id: user.id,
+      subject_id: subject.id,
+      recorded_by: user.id,
       eaten_at: eatenAt,
+      kind,
       portion_size: portionSize || null,
       notes: notes || null,
     })
@@ -99,7 +113,7 @@ export async function saveMeal(input: SaveMealInput): Promise<SaveMealResult> {
 
   revalidatePath("/history");
   revalidatePath("/log");
-  return { ok: true, mealId: meal.id };
+  return { ok: true, mealId: meal.id, subjectId: subject.id };
 }
 
 const SetPhotoSchema = z.object({
@@ -118,15 +132,16 @@ export async function setMealPhoto(input: z.input<typeof SetPhotoSchema>) {
   if (!parsed.success) return { ok: false, error: "Invalid photo reference." };
 
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) return { ok: false, error: "Not signed in." };
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+  const { subject } = access;
 
-  // The path must sit under this user's prefix. RLS on storage.objects already
-  // enforces this for the upload itself; checking again here stops a crafted
-  // request from pointing a meal row at someone else's object.
-  if (!parsed.data.photoPath.startsWith(`${user.id}/`)) {
+  // The path must sit under the SUBJECT's prefix, not the uploader's -- a photo
+  // one family member takes has to be readable by the others. RLS on
+  // storage.objects already enforces this for the upload itself; checking again
+  // here stops a crafted request from pointing a meal row at another subject's
+  // object.
+  if (!parsed.data.photoPath.startsWith(`${subject.id}/`)) {
     return { ok: false, error: "Invalid photo path." };
   }
 
@@ -134,10 +149,45 @@ export async function setMealPhoto(input: z.input<typeof SetPhotoSchema>) {
     .from("meals")
     .update({ photo_path: parsed.data.photoPath })
     .eq("id", parsed.data.mealId)
-    .eq("user_id", user.id);
+    .eq("subject_id", subject.id);
 
   if (error) return { ok: false, error: error.message };
 
   revalidatePath("/history");
+  return { ok: true };
+}
+
+const UndoMealSchema = z.object({ mealId: z.string().uuid() });
+
+/**
+ * Delete a meal that was just created, for the quick-add drink buttons.
+ *
+ * Those save on a single tap with no confirmation step, which is the whole
+ * point of them -- but it means a mis-tap writes a row that quietly distorts
+ * the gap sequence. Undo is what makes one-tap logging safe rather than merely
+ * fast.
+ *
+ * Separate from `deleteMeal` in app/history/actions.ts because that one
+ * redirects to /history on success; here the person is mid-flow on /log and
+ * moving them would be its own small disaster.
+ */
+export async function undoMeal(input: z.input<typeof UndoMealSchema>) {
+  const parsed = UndoMealSchema.safeParse(input);
+  if (!parsed.success) return { ok: false, error: "Invalid request." };
+
+  const supabase = await createClient();
+  const access = await requireEditableSubject(supabase);
+  if (!access.ok) return { ok: false, error: access.error };
+
+  const { error } = await supabase
+    .from("meals")
+    .delete()
+    .eq("id", parsed.data.mealId)
+    .eq("subject_id", access.subject.id);
+
+  if (error) return { ok: false, error: error.message };
+
+  revalidatePath("/history");
+  revalidatePath("/log");
   return { ok: true };
 }

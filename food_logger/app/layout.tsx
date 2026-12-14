@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { TimezoneSync } from "@/components/TimezoneSync";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -25,7 +26,10 @@ export const viewport: Viewport = {
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
     <html lang="en">
-      <body className="min-h-dvh bg-cream text-ink antialiased">{children}</body>
+      <body className="min-h-dvh bg-cream text-ink antialiased">
+        <TimezoneSync />
+        {children}
+      </body>
     </html>
   );
 }

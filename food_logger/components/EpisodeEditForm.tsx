@@ -4,10 +4,13 @@ import { useState } from "react";
 import { useRouter } from "next/navigation";
 import { deleteEpisode, updateEpisode } from "@/app/history/actions";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/time";
+import { VitalsFields, type Vitals } from "./VitalsFields";
+import type { GlucoseUnit } from "@/lib/supabase/schema.types";
 
 export function EpisodeEditForm({
   episodeId,
   initial,
+  glucoseUnit,
 }: {
   episodeId: string;
   initial: {
@@ -16,7 +19,9 @@ export function EpisodeEditForm({
     symptoms: string[];
     severity: number | null;
     notes: string;
+    vitals: Vitals;
   };
+  glucoseUnit: GlucoseUnit;
 }) {
   const router = useRouter();
   const [startedAt, setStartedAt] = useState(toLocalInputValue(new Date(initial.startedAt)));
@@ -28,6 +33,7 @@ export function EpisodeEditForm({
   const [custom, setCustom] = useState("");
   const [severity, setSeverity] = useState(initial.severity ?? 5);
   const [notes, setNotes] = useState(initial.notes);
+  const [vitals, setVitals] = useState<Vitals>(initial.vitals);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -49,6 +55,10 @@ export function EpisodeEditForm({
       symptoms,
       severity,
       notes: notes || null,
+      glucoseMmolL: vitals.glucoseMmolL,
+      pulseBpm: vitals.pulseBpm,
+      bpSystolic: vitals.bpSystolic,
+      bpDiastolic: vitals.bpDiastolic,
     });
     setBusy(false);
     if (!result.ok) {
@@ -124,6 +134,7 @@ export function EpisodeEditForm({
         <span className="text-sm font-medium text-ink">Started</span>
         <input
           type="datetime-local"
+            suppressHydrationWarning
           value={startedAt}
           onChange={(e) => setStartedAt(e.target.value)}
           className="mt-1 w-full rounded-xl border border-ink/15 bg-white px-4 py-3 outline-none focus:border-ink/40"
@@ -146,6 +157,7 @@ export function EpisodeEditForm({
             <span className="text-sm font-medium text-ink">Ended</span>
             <input
               type="datetime-local"
+            suppressHydrationWarning
               value={endedAt}
               onChange={(e) => setEndedAt(e.target.value)}
               className="mt-1 w-full rounded-xl border border-ink/15 bg-white px-4 py-3 outline-none focus:border-ink/40"
@@ -153,6 +165,8 @@ export function EpisodeEditForm({
           </label>
         )}
       </div>
+
+      <VitalsFields vitals={vitals} onChange={setVitals} unit={glucoseUnit} />
 
       <label className="block">
         <span className="text-sm font-medium text-ink">Notes (optional)</span>

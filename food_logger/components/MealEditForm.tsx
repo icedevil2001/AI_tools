@@ -5,10 +5,12 @@ import { useRouter } from "next/navigation";
 import { deleteMeal, updateMeal } from "@/app/history/actions";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/time";
 import { IngredientChips, type ChipIngredient } from "./IngredientChips";
+import type { PersonalHistory } from "@/lib/ingredients/flags";
 
 export function MealEditForm({
   mealId,
   initial,
+  history = {},
 }: {
   mealId: string;
   initial: {
@@ -17,6 +19,8 @@ export function MealEditForm({
     notes: string;
     ingredients: ChipIngredient[];
   };
+  /** This subject's own eating history, for flagging chips. */
+  history?: Record<string, PersonalHistory>;
 }) {
   const router = useRouter();
   const [eatenAt, setEatenAt] = useState(toLocalInputValue(new Date(initial.eatenAt)));
@@ -55,7 +59,7 @@ export function MealEditForm({
     <div className="space-y-6">
       <section>
         <h2 className="mb-2 text-sm font-medium text-ink">Ingredients</h2>
-        <IngredientChips ingredients={ingredients} onChange={setIngredients} />
+        <IngredientChips ingredients={ingredients} onChange={setIngredients} history={history} />
       </section>
 
       <label className="block">
