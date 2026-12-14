@@ -1,0 +1,10 @@
+[package]
+name = "disk_analyzer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+blake3 = { version = "1", features = ["mmap", "rayon"] }
+ratatui = "0.29"
+rayon = "1"
+trash = "~5.2"
